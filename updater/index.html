@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Update your shelf list · Book Finder</title>
+<style>
+  :root { --purple:#5b21b6; --purple-dark:#2e1065; --orange:#f97316; --ink:#1b1f2a; --paper:#f5efdd; --line:#d8cca0; --ok:#166534; --bad:#9f1239; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font:18px/1.5 Georgia, "Source Serif 4", serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 1.7rem; margin: 0 0 6px; color: var(--purple-dark); }
+  p.lead { margin: 0 0 18px; }
+  ol.steps { padding-left: 1.2em; margin: 0 0 22px; }
+  ol.steps li { margin-bottom: 6px; }
+  .privacy { background:#fff; border:2px solid var(--line); border-left:6px solid var(--purple); padding:12px 14px; margin: 0 0 22px; border-radius: 6px; font-size: .95rem; }
+  label { display:block; font-weight:bold; margin: 16px 0 6px; }
+  select, input[type=password], input[type=file] { width:100%; font: inherit; padding: 10px; border:2px solid #7a6a30; border-radius:6px; background:#fff; color:var(--ink); }
+  button { font: inherit; font-weight:bold; margin-top: 22px; padding: 12px 22px; border:0; border-radius:6px; background:var(--purple); color:#fff; cursor:pointer; }
+  button:disabled { background:#8b7fb0; cursor:not-allowed; }
+  button.secondary { background:#fff; color:var(--purple-dark); border:2px solid var(--purple); margin-left: 8px; }
+  :focus-visible { outline: 3px solid var(--orange); outline-offset: 2px; }
+  #summary, #result { margin-top: 20px; padding: 12px 14px; border-radius: 6px; background:#fff; border:2px solid var(--line); }
+  #result.ok { border-color: var(--ok); } #result.ok strong { color: var(--ok); }
+  #result.bad { border-color: var(--bad); } #result.bad strong { color: var(--bad); }
+  [hidden] { display:none !important; }
+  small { color:#4a4a4a; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Update your shelf list</h1>
+  <p class="lead">This changes which books show as <em>available</em> in Book Finder. It takes about a minute.</p>
+
+  <ol class="steps">
+    <li>In Destiny, run the <strong>Title &amp; Copy List</strong> report and save it as an <strong>Excel file (.xlsx)</strong>.</li>
+    <li>Choose your school, type the passcode, and pick the file below.</li>
+    <li>Press <strong>Update shelf list</strong>. Students will see the new list within about 10 minutes.</li>
+  </ol>
+
+  <div class="privacy">
+    <strong>Privacy:</strong> your computer reads the file here and keeps only the barcodes of books that are on the shelf.
+    Student names, patron barcodes and every other column stay on your computer and are never sent.
+  </div>
+
+  <form id="form" autocomplete="off">
+    <label for="school">School</label>
+    <select id="school" required>
+      <option value="galileo">Galileo</option>
+    </select>
+
+    <label for="pass">Passcode</label>
+    <input id="pass" type="password" autocomplete="off" required>
+
+    <label for="file">Title &amp; Copy List file</label>
+    <input id="file" type="file" accept=".xlsx,.csv" required>
+
+    <div id="summary" hidden aria-live="polite"></div>
+
+    <button id="go" type="submit" disabled>Update shelf list</button>
+  </form>
+
+  <div id="result" hidden role="status" aria-live="polite" tabindex="-1"></div>
+</main>
+
+<script src="shelflist.js"></script>
+<script>
+(function () {
+  var ENDPOINT = "https://bookfinder-updater.galileo-library.workers.dev/";
+  var $ = function (id) { return document.getElementById(id); };
+  var parsed = null;
+
+  function show(el, html, cls) {
+    el.hidden = false; el.className = cls || ""; el.innerHTML = html;
+  }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+
+  $("file").addEventListener("change", async function () {
+    parsed = null; $("go").disabled = true; $("result").hidden = true;
+    var f = this.files[0];
+    if (!f) { $("summary").hidden = true; return; }
+    show($("summary"), "Reading the file…");
+    try {
+      var isCsv = /\.csv$/i.test(f.name);
+      var data = isCsv ? await f.text() : await f.arrayBuffer();
+      parsed = await ShelfList.extractAvailability(data, isCsv ? "csv" : "xlsx");
+      if (!parsed.barcodes.length) throw new Error("No books on the shelf were found in this file.");
+      show($("summary"), "Found <strong>" + parsed.totalCopies.toLocaleString() + "</strong> copies in the file, <strong>" +
+        parsed.barcodes.length.toLocaleString() + "</strong> of them on the shelf.");
+      $("go").disabled = false;
+    } catch (e) {
+      show($("summary"), "<strong>Could not read that file.</strong> " + esc(e.message));
+    }
+  });
+
+  async function send(confirm) {
+    $("go").disabled = true;
+    show($("result"), "Sending…");
+    try {
+      var r = await fetch(ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ school: $("school").value, passcode: $("pass").value, barcodes: parsed.barcodes, confirm: confirm === true })
+      });
+      var j = await r.json();
+      if (j.ok) {
+        show($("result"), "<strong>Done.</strong> " + j.school + " now shows " + j.count.toLocaleString() +
+          " books on the shelf" + (j.previous ? " (it was " + j.previous.toLocaleString() + ")" : "") +
+          ". Students will see it within about 10 minutes.<br><small>Dated " + esc(j.generated_at) + ".</small>", "ok");
+        $("pass").value = ""; $("file").value = ""; parsed = null; $("summary").hidden = true;
+        $("result").focus();
+        return;
+      }
+      if (j.needsConfirm) {
+        show($("result"), "<strong>Please check.</strong> " + esc(j.error) + " Is that right?<br>" +
+          '<button type="button" id="yes">Yes, update anyway</button><button type="button" id="no" class="secondary">Cancel</button>', "bad");
+        $("yes").onclick = function () { send(true); };
+        $("no").onclick = function () { $("result").hidden = true; $("go").disabled = false; };
+        return;
+      }
+      show($("result"), "<strong>Not updated.</strong> " + esc(j.error || "Something went wrong."), "bad");
+    } catch (e) {
+      show($("result"), "<strong>Not updated.</strong> Could not reach the update service. Check your internet connection and try again.", "bad");
+    }
+    $("go").disabled = !parsed;
+    $("result").focus();
+  }
+
+  $("form").addEventListener("submit", function (ev) { ev.preventDefault(); if (parsed) send(false); });
+})();
+</script>
+</body>
+</html>
