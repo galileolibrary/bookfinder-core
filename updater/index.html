@@ -59,7 +59,7 @@
 
     <label for="marc">New books? Add your MARC file <small>(optional)</small></label>
     <input id="marc" type="file">
-    <p><small>Only if you added books. The shelf list is always updated right away. New books wait for the librarian to approve them, then appear in a day or so.</small></p>
+    <p><small>Only if you added books. The shelf list is always updated right away. New books wait for system review, then appear in a day or so.</small></p>
     <div id="marcnote" hidden aria-live="polite"></div>
 
     <button id="go" type="submit" disabled>Update shelf list</button>
@@ -151,7 +151,7 @@
       await intakeCall(batch, "copies", mk("Copy list upload " + batch, cb));
       await intakeCall(batch, "finish", "{}");
       $("marc").value = ""; marcOk = false; $("marcnote").hidden = true;
-      return "<br><strong>New books sent.</strong> The librarian will review them and approve the update. Nothing about new books changes until then.";
+      return "<br><strong>New books sent.</strong> They are waiting for system review. Nothing about new books changes until then.";
     } catch (e) {
       return "<br><strong>New books were not sent.</strong> " + esc(e.message) + " Your shelf list is fine. Try again, or tell the librarian.";
     }
