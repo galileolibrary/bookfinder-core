@@ -118,39 +118,44 @@
     return zipRead(bytes, entries, path);
   }
 
-  // Calls onRow(barcodeText, statusText|null) for each data row.
-  // Returns { hasStatus }.
-  async function walkXlsx(bytes, onRow) {
+  // Walks the first worksheet. `wanted` is a list of header names to keep (must
+  // include "Barcode"). Calls onRow({Name: text, ...}) for every data row and
+  // returns { found: {Name: columnLetter} } for the headers that exist.
+  async function walkXlsx(bytes, wanted, onRow) {
     var entries = zipEntries(bytes);
     var shared = sharedStrings(await zipRead(bytes, entries, "xl/sharedStrings.xml"));
     var xml = await firstSheetXml(bytes, entries);
     var rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/g, cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
-    var bcol = null, scol = null, headerSeen = 0, m;
+    var found = null, wantedCols = null, headerSeen = 0, m, cm, ref;
     while ((m = rowRe.exec(xml))) {
-      var cells = {}, cm;
-      cellRe.lastIndex = 0;
       var body = m[1];
-      while ((cm = cellRe.exec(body))) {
-        var ref = (cm[1].match(/\br="([A-Z]+\d+)"/) || [])[1];
-        if (!ref) continue;
-        var col = colOf(ref);
-        if (bcol === null || col === bcol || col === scol) cells[col] = cellValue(cm[1], cm[2], shared);
-      }
-      if (bcol === null) {                       // still looking for the header row
+      cellRe.lastIndex = 0;
+      if (found === null) {                      // still looking for the header row
         if (++headerSeen > 30) break;
-        // headers need every cell, so re-read this row fully
-        var all = {}; cellRe.lastIndex = 0;
+        var f = {};
         while ((cm = cellRe.exec(body))) {
-          var r2 = (cm[1].match(/\br="([A-Z]+\d+)"/) || [])[1];
-          if (r2) all[colOf(r2)] = cellValue(cm[1], cm[2], shared).trim();
+          ref = (cm[1].match(/\br="([A-Z]+\d+)"/) || [])[1];
+          if (!ref) continue;
+          var name = cellValue(cm[1], cm[2], shared).trim();
+          if (wanted.indexOf(name) >= 0 && !(name in f)) f[name] = colOf(ref);
         }
-        for (var c in all) { if (all[c] === "Barcode") bcol = c; if (all[c] === "Status") scol = c; }
+        if (f["Barcode"] !== undefined) {
+          found = f; wantedCols = {};
+          for (var n in f) wantedCols[f[n]] = n;
+        }
         continue;
       }
-      onRow(cells[bcol], scol ? (cells[scol] == null ? "" : cells[scol]) : null);
+      var rec = {};
+      while ((cm = cellRe.exec(body))) {
+        ref = (cm[1].match(/\br="([A-Z]+\d+)"/) || [])[1];
+        if (!ref) continue;
+        var nm = wantedCols[colOf(ref)];
+        if (nm) rec[nm] = cellValue(cm[1], cm[2], shared);
+      }
+      onRow(rec);
     }
-    if (bcol === null) throw new Error("No 'Barcode' column found. Is this the Title & Copy List export?");
-    return { hasStatus: scol !== null };
+    if (found === null) throw new Error("No 'Barcode' column found. Is this the Title & Copy List export?");
+    return { found: found };
   }
 
   // ---------- CSV (fallback) ----------
@@ -172,15 +177,29 @@
     if (f !== "" || row.length) { row.push(f); rows.push(row); }
     return rows;
   }
-  function walkCsv(text, onRow) {
-    var rows = parseCsv(text), hi = -1, b = -1, s = -1;
+  function walkCsv(text, wanted, onRow) {
+    var rows = parseCsv(text), hi = -1, idx = null;
     for (var i = 0; i < Math.min(rows.length, 30); i++) {
       var h = rows[i].map(function (x) { return x.trim(); });
-      if (h.indexOf("Barcode") >= 0) { hi = i; b = h.indexOf("Barcode"); s = h.indexOf("Status"); break; }
+      if (h.indexOf("Barcode") >= 0) {
+        hi = i; idx = {};
+        wanted.forEach(function (w) { var k = h.indexOf(w); if (k >= 0) idx[w] = k; });
+        break;
+      }
     }
     if (hi < 0) throw new Error("No 'Barcode' column found. Is this the Title & Copy List export?");
-    for (var j = hi + 1; j < rows.length; j++) onRow(rows[j][b], s >= 0 ? (rows[j][s] == null ? "" : rows[j][s]) : null);
-    return { hasStatus: s >= 0 };
+    for (var j = hi + 1; j < rows.length; j++) {
+      var rec = {};
+      for (var w in idx) rec[w] = rows[j][idx[w]] == null ? "" : rows[j][idx[w]];
+      onRow(rec);
+    }
+    return { found: idx };
+  }
+
+  function walk(input, kind, wanted, onRow) {
+    return kind === "csv"
+      ? Promise.resolve(walkCsv(input, wanted, onRow))
+      : walkXlsx(input instanceof Uint8Array ? input : new Uint8Array(input), wanted, onRow);
   }
 
   // ---------- public ----------
@@ -191,22 +210,44 @@
     return bc;
   }
 
-  // input: ArrayBuffer/Uint8Array (xlsx) or string (csv text)
+  // input: ArrayBuffer/Uint8Array (xlsx) or string (csv text).
+  // Returns the barcodes that are on the shelf.
   async function extractAvailability(input, kind) {
     var set = new Set(), total = 0;
-    function onRow(b, st) {
-      var bc = cleanBarcode(b);
+    var info = await walk(input, kind, ["Barcode", "Status"], function (rec) {
+      var bc = cleanBarcode(rec.Barcode);
       if (!bc) return;
       total++;
-      if (st === null || AVAILABLE_STATUSES.indexOf(String(st).trim().toLowerCase()) >= 0) set.add(bc);
-    }
-    var info = kind === "csv"
-      ? walkCsv(input, onRow)
-      : await walkXlsx(input instanceof Uint8Array ? input : new Uint8Array(input), onRow);
-    return { barcodes: Array.from(set).sort(), totalCopies: total, hasStatus: info.hasStatus };
+      var st = rec.Status;
+      if (st === undefined || AVAILABLE_STATUSES.indexOf(String(st).trim().toLowerCase()) >= 0) set.add(bc);
+    });
+    return { barcodes: Array.from(set).sort(), totalCopies: total, hasStatus: "Status" in info.found };
   }
 
-  var api = { extractAvailability: extractAvailability, AVAILABLE_STATUSES: AVAILABLE_STATUSES };
+  // The slimmed-down copy list the catalog build needs: ONLY these columns.
+  // Patron names, patron barcodes, due dates, fines etc. are never read.
+  var COPY_COLUMNS = ["Barcode", "Status", "Call Number", "Categories"];
+  function csvCell(v) {
+    v = String(v == null ? "" : v);
+    return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  }
+  async function extractCopies(input, kind) {
+    var rows = [];
+    var info = await walk(input, kind, COPY_COLUMNS, function (rec) {
+      var bc = cleanBarcode(rec.Barcode);
+      if (!bc) return;
+      rows.push(rec);
+      rec.Barcode = bc;
+    });
+    var cols = COPY_COLUMNS.filter(function (c) { return c in info.found; });
+    var lines = [cols.map(csvCell).join(",")];
+    rows.forEach(function (r) {
+      lines.push(cols.map(function (c) { return csvCell(r[c] == null ? "" : String(r[c]).trim()); }).join(","));
+    });
+    return { csv: lines.join("\n") + "\n", rows: rows.length, columns: cols };
+  }
+
+  var api = { extractAvailability: extractAvailability, extractCopies: extractCopies, COPY_COLUMNS: COPY_COLUMNS, AVAILABLE_STATUSES: AVAILABLE_STATUSES };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.ShelfList = api;
 })(typeof self !== "undefined" ? self : this);

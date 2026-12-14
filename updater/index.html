@@ -39,7 +39,7 @@
   </ol>
 
   <div class="privacy">
-    <strong>Privacy:</strong> your computer reads the file here and keeps only the barcodes of books that are on the shelf.
+    <strong>Privacy:</strong> your computer reads the file here and keeps only each copy's barcode, status and call number.
     Student names, patron barcodes and every other column stay on your computer and are never sent.
   </div>
 
@@ -56,6 +56,11 @@
     <input id="file" type="file" accept=".xlsx,.csv" required>
 
     <div id="summary" hidden aria-live="polite"></div>
+
+    <label for="marc">New books? Add your MARC file <small>(optional)</small></label>
+    <input id="marc" type="file">
+    <p><small>Only if you added books. The shelf list is always updated right away. New books wait for the librarian to approve them, then appear in a day or so.</small></p>
+    <div id="marcnote" hidden aria-live="polite"></div>
 
     <button id="go" type="submit" disabled>Update shelf list</button>
   </form>
@@ -93,6 +98,65 @@
     }
   });
 
+  var marcOk = false;
+  $("marc").addEventListener("change", async function () {
+    marcOk = false; var f = this.files[0], n = $("marcnote");
+    if (!f) { n.hidden = true; return; }
+    try {
+      var head = new Uint8Array(await f.slice(0, 24).arrayBuffer());
+      var tail = new Uint8Array(await f.slice(Math.max(0, f.size - 4)).arrayBuffer());
+      var lead = String.fromCharCode.apply(null, head.slice(0, 5));
+      if (!/^\d{5}$/.test(lead) || tail.indexOf(0x1d) < 0) throw new Error("This does not look like a MARC file.");
+      if (f.size > 60e6) throw new Error("This file is much larger than expected.");
+      marcOk = true;
+      show(n, "MARC file ready (" + (f.size / 1e6).toFixed(1) + " MB).");
+    } catch (e) { show(n, "<strong>Could not use that file.</strong> " + esc(e.message)); }
+  });
+
+  async function gzipB64(bytes) {
+    var cs = new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip")));
+    var blob = await cs.blob();
+    return await new Promise(function (res, rej) {
+      var fr = new FileReader();
+      fr.onload = function () { res(String(fr.result).split(",")[1]); };
+      fr.onerror = function () { rej(fr.error); };
+      fr.readAsDataURL(blob);
+    });
+  }
+  function stamp() {
+    var d = new Date(), p = function (n) { return String(n).padStart(2, "0"); };
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+  async function intakeCall(batch, kind, body) {
+    var r = await fetch(ENDPOINT + "intake/" + $("school").value + "/" + batch + "/" + kind, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Passcode": $("pass").value }, body: body
+    });
+    var j = await r.json().catch(function () { return {}; });
+    if (!j.ok) throw new Error(j.error || "Upload failed.");
+  }
+  // returns a sentence to show after the shelf-list message
+  async function sendNewBooks() {
+    var mf = $("marc").files[0], lf = $("file").files[0];
+    if (!mf || !marcOk || !lf) return "";
+    var batch = stamp();
+    try {
+      show($("marcnote"), "Sending new-book files… (this can take a minute)");
+      var isCsv = /\.csv$/i.test(lf.name);
+      var data = isCsv ? await lf.text() : await lf.arrayBuffer();
+      var copies = await ShelfList.extractCopies(data, isCsv ? "csv" : "xlsx");
+      var mk = function (msg, b64) { return new Blob(['{"message":"' + msg + '","branch":"main","content":"', b64, '"}'], { type: "application/json" }); };
+      var mb = await gzipB64(new Uint8Array(await mf.arrayBuffer()));
+      await intakeCall(batch, "marc", mk("MARC upload " + batch, mb));
+      var cb = await gzipB64(new TextEncoder().encode(copies.csv));
+      await intakeCall(batch, "copies", mk("Copy list upload " + batch, cb));
+      await intakeCall(batch, "finish", "{}");
+      $("marc").value = ""; marcOk = false; $("marcnote").hidden = true;
+      return "<br><strong>New books sent.</strong> The librarian will review them and approve the update. Nothing about new books changes until then.";
+    } catch (e) {
+      return "<br><strong>New books were not sent.</strong> " + esc(e.message) + " Your shelf list is fine. Try again, or tell the librarian.";
+    }
+  }
+
   async function send(confirm) {
     $("go").disabled = true;
     show($("result"), "Sending…");
@@ -104,9 +168,12 @@
       });
       var j = await r.json();
       if (j.ok) {
-        show($("result"), "<strong>Done.</strong> " + j.school + " now shows " + j.count.toLocaleString() +
+        var base = "<strong>Done.</strong> " + j.school + " now shows " + j.count.toLocaleString() +
           " books on the shelf" + (j.previous ? " (it was " + j.previous.toLocaleString() + ")" : "") +
-          ". Students will see it within about 10 minutes.<br><small>Dated " + esc(j.generated_at) + ".</small>", "ok");
+          ". Students will see it within about 10 minutes.<br><small>Dated " + esc(j.generated_at) + ".</small>";
+        show($("result"), base, "ok");
+        var extra = await sendNewBooks();
+        show($("result"), base + extra, extra.indexOf("not sent") >= 0 ? "bad" : "ok");
         $("pass").value = ""; $("file").value = ""; parsed = null; $("summary").hidden = true;
         $("result").focus();
         return;
