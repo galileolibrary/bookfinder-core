@@ -34,7 +34,7 @@
 
   <ol class="steps">
     <li>In Destiny, run the <strong>Title &amp; Copy List</strong> report and save it as an <strong>Excel file (.xlsx)</strong>.</li>
-    <li>Choose your school, type the passcode, and pick the file below.</li>
+    <li id="step2">Choose your school, type the passcode, and pick the file below.</li>
     <li>Press <strong>Update shelf list</strong>. Students will see the new list within about 10 minutes.</li>
   </ol>
 
@@ -44,11 +44,13 @@
   </div>
 
   <form id="form" autocomplete="off">
-    <label for="school">School</label>
+    <label for="school" id="schoollabel">School</label>
     <select id="school" required>
+      <option value="">Choose your school…</option>
       <option value="galileo">Galileo</option>
       <option value="francisco">Francisco</option>
     </select>
+    <p id="schoolname" hidden></p>
 
     <label for="pass">Passcode</label>
     <input id="pass" type="password" autocomplete="off" required>
@@ -75,6 +77,19 @@
   var ENDPOINT = "https://bookfinder-updater.galileo-library.workers.dev/";
   var $ = function (id) { return document.getElementById(id); };
   var parsed = null;
+
+  // A school's own link (…/updater/?school=francisco) fills in and hides the school list,
+  // so teachers see only their school. Without a valid school in the link, the list shows.
+  var SCHOOL_NAMES = { galileo: "Galileo", francisco: "Francisco" };
+  var wanted = (new URLSearchParams(location.search).get("school") || "").toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(SCHOOL_NAMES, wanted)) {
+    $("school").value = wanted;
+    $("school").hidden = true;
+    $("schoollabel").hidden = true;
+    $("schoolname").hidden = false;
+    $("schoolname").innerHTML = "<strong>School:</strong> " + esc(SCHOOL_NAMES[wanted]);
+    $("step2").innerHTML = "Type the passcode, and pick the file below.";
+  }
 
   function show(el, html, cls) {
     el.hidden = false; el.className = cls || ""; el.innerHTML = html;
